@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Daily Web Login - macOS 菜单栏应用，每日定时打开网址 + yngal 签到寻宝 + 飞书推送。"""
 
+import fcntl
 import json
 import logging
 import os
 import subprocess
+import sys
 from datetime import datetime, timedelta, timezone
 
 import rumps
@@ -14,11 +16,14 @@ from dotenv import load_dotenv
 
 from yngal import YngalClient, YngalError
 from kf_checkin import KfClient, KfError
+import autostart
 import feishu
 
-CONFIG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "daily_web_login.log")
-ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_FILE = os.path.join(_BASE_DIR, "config.json")
+LOG_FILE = os.path.join(_BASE_DIR, "daily_web_login.log")
+ENV_FILE = os.path.join(_BASE_DIR, ".env")
+LOCK_FILE = os.path.join(_BASE_DIR, ".daily_web_login.lock")
 
 # 启动时加载 .env 凭证文件（YNGAL_EMAIL/PASSWORD、FEISHU_WEBHOOK_URL）
 # py2app 打包后 __file__ 在 Contents/Resources/ 下，.env 也需放在那里
@@ -32,6 +37,28 @@ logging.basicConfig(
 )
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+
+def acquire_single_instance_lock():
+    """确保同一时间只有一个实例在运行，返回需保持引用的文件对象。
+
+    必要性：开机自启动（launchd）与手动 `./start.sh` 可能同时触发启动，
+    两个 rumps 实例会在菜单栏出现两个图标、重复打开网址、重复推送飞书。
+    install 开机自启动时会 bootstrap 任务，launchd 立刻拉起一个新实例，
+    而当前这个手动启动的实例仍在运行 —— 新实例会在这里检测到锁并安静退出。
+
+    用 flock 而非 PID 文件判断：进程退出（含被 kill -9）时锁由内核自动释放，
+    不会因为残留文件而误判；锁文件本身可以一直留着。
+    """
+    fp = open(LOCK_FILE, "w", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fp.close()
+        return None
+    fp.write(str(os.getpid()))
+    fp.flush()
+    return fp
 
 
 def load_config():
@@ -167,6 +194,11 @@ class DailyWebLoginApp(rumps.App):
         kf_label = ("✓ " if self.kf_enabled else "☐ ") + "绯月签到"
         items.append(rumps.MenuItem(kf_label, callback=self._on_toggle_kf))
         items.append(rumps.MenuItem("测试飞书推送", callback=self._on_test_feishu))
+        items.append(rumps.separator)
+
+        # ── 系统集成区 ──
+        autostart_label = ("✓ " if autostart.is_installed() else "☐ ") + "开机自启动"
+        items.append(rumps.MenuItem(autostart_label, callback=self._on_toggle_autostart))
         items.append(rumps.separator)
 
         # ── 底部：定时与退出 ──
@@ -409,6 +441,33 @@ class DailyWebLoginApp(rumps.App):
     def _on_quit(self, _):
         rumps.quit_application()
 
+    def _on_toggle_autostart(self, sender):
+        """切换开机自启动（macOS LaunchAgent）。
+
+        安装/卸载逻辑统一在 autostart.py 中，菜单只做转发。
+        install 时 launchd 会按 RunAtLoad 立刻拉起一个新实例，但当前实例
+        仍持有单实例锁，新实例会自行退出，不会出现两个菜单栏图标。
+        """
+        try:
+            if autostart.is_installed():
+                ok, msg = autostart.uninstall()
+                title = "开机自启动已关闭"
+            else:
+                ok, msg = autostart.install()
+                title = "开机自启动已启用"
+        except Exception as e:
+            logging.exception("切换开机自启动失败")
+            rumps.notification("Daily Web Login", "开机自启动", f"操作失败: {e}")
+            return
+
+        logging.info("开机自启动切换: %s\n%s", title, msg)
+        self._refresh_menu()
+        rumps.notification(
+            "Daily Web Login",
+            title if ok else "开机自启动操作失败",
+            "下次登录 macOS 时自动启动" if autostart.is_installed() else "已取消开机自启动",
+        )
+
     # ── schedule ─────────────────────────────────────────────────────────
 
     def _register_schedule(self):
@@ -540,4 +599,9 @@ class DailyWebLoginApp(rumps.App):
 # ── entry point ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
+    # 单实例保护：launchd 与手动启动可能撞在一起，后来者直接退出
+    _instance_lock = acquire_single_instance_lock()
+    if _instance_lock is None:
+        logging.warning("已有实例在运行，本次启动退出")
+        sys.exit(0)
     DailyWebLoginApp().run()
