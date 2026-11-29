@@ -4,12 +4,7 @@
 - 同步架构（requests.Session），匹配 Daily-Web-Login 主线程同步模型
 - 异常分类（AuthenticationError/ForumError/NetworkError），带 retryable 标记
 - URL 安全校验，防开放重定向
-- GBK/GB18030 编码处理
-
-论坛背景：
-- 运行在传统 GBK/PHP 环境，requests 字典默认 UTF-8 会导致中文用户名变乱码
-- 因此登录表单体需显式以 gb18030 编码
-- HTML 响应也以 gb18030 解码
+- 登录表单和 HTML 响应使用 UTF-8，兼容页面开头的 BOM
 """
 
 from __future__ import annotations
@@ -74,8 +69,8 @@ def _validate_kf_url(url):
 
 
 def _decode_html(response):
-    """该站声明 GBK；GB18030 是其兼容超集。"""
-    return response.content.decode("gb18030", errors="replace")
+    """解码论坛的 UTF-8 页面，并移除开头的 BOM（如有）。"""
+    return response.content.decode("utf-8-sig", errors="replace")
 
 
 def _normalize_text(value):
@@ -191,10 +186,7 @@ class KfClient:
         return resp
 
     def login(self):
-        """登录绯月论坛。成功后返回 (index_html, account_url)。
-
-        注意：论坛运行在传统 GBK/PHP 环境，中文用户名需以 GBK 编码提交。
-        """
+        """登录绯月论坛。成功后返回 (index_html, account_url)。"""
         # 先访问登录页获取 cookie
         self._get(self.LOGIN_URL)
 
@@ -209,8 +201,7 @@ class KfClient:
             "pwpwd": self.password,
             "submit": "登录",
         }
-        # 显式生成 GBK 表单体（requests 字典默认 UTF-8）
-        encoded_payload = urlencode(payload, encoding="gb18030", errors="strict")
+        encoded_payload = urlencode(payload, encoding="utf-8")
 
         try:
             resp = self.session.post(
